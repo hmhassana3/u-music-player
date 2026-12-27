@@ -55,6 +55,10 @@ jobs:
               echo "cd-override appended"
             fi
           fi
+          # Web: allow in-app rename instead of blocking
+          if [ -f "$PROJECT_DIR/web/js/app.js" ]; then
+            sed -i "s/if (Native.web) { needApp('Renaming the real file on your phone'); return; }/if (Native.web) { where = 'app'; }/g" "$PROJECT_DIR/web/js/app.js" || true
+          fi
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -90,7 +94,9 @@ jobs:
 
       - name: Apply native Android code (service, plugin, manifest, resources)
         working-directory: ${{ env.PROJECT_DIR }}
-        run: node scripts/patch-android.js
+        run: |
+          node scripts/patch-android.js
+          if [ -f "$GITHUB_WORKSPACE/install-fix.js" ]; then node "$GITHUB_WORKSPACE/install-fix.js"; fi
 
       - name: Sync Capacitor
         working-directory: ${{ env.PROJECT_DIR }}
@@ -111,7 +117,7 @@ jobs:
           set -o pipefail
           GOPTS="--no-daemon --console=plain -Dorg.gradle.internal.http.connectionTimeout=90000 -Dorg.gradle.internal.http.socketTimeout=90000 -Dorg.gradle.internal.repository.max.retries=6 -Dorg.gradle.internal.repository.initial.backoff=2000"
           build() { ( cd android && chmod +x gradlew && ./gradlew assembleDebug $GOPTS 2>&1 | tee ../gradle-build.log ); }
-          rebuild_with() { rm -rf android; npx cap add android > /dev/null; UMP_ADS=$1 UMP_PROMO=$2 UMP_FALLBACK=1 node scripts/patch-android.js; npx cap sync android > /dev/null; }
+          rebuild_with() { rm -rf android; npx cap add android > /dev/null; UMP_ADS=$1 UMP_PROMO=$2 UMP_FALLBACK=1 node scripts/patch-android.js; if [ -f "$GITHUB_WORKSPACE/install-fix.js" ]; then node "$GITHUB_WORKSPACE/install-fix.js"; fi; npx cap sync android > /dev/null; }
           ok=0
           for i in 1 2; do
             echo "=== Build attempt $i (all features) ==="
@@ -198,6 +204,9 @@ jobs:
             if ! grep -q "branded U Music Player" "$PROJECT_DIR/web/css/style.css"; then
               cat cd-override.css >> "$PROJECT_DIR/web/css/style.css"
             fi
+          fi
+          if [ -f "$PROJECT_DIR/web/js/app.js" ]; then
+            sed -i "s/if (Native.web) { needApp('Renaming the real file on your phone'); return; }/if (Native.web) { where = 'app'; }/g" "$PROJECT_DIR/web/js/app.js" || true
           fi
 
       - name: Set up Node.js
