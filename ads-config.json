@@ -1,0 +1,12 @@
+{
+  "enabled": true,
+  "testMode": true,
+  "appId": "ca-app-pub-4344455280988943~4326214540",
+  "banner": "ca-app-pub-4344455280988943/6176839493",
+  "rewarded": "ca-app-pub-4344455280988943/4599646902",
+  "native": "ca-app-pub-4344455280988943/6312570869",
+  "appOpen": "ca-app-pub-4344455280988943/1913773814",
+  "appOpenAwayMin": 10,
+  "nativeRefreshSec": 40,
+  "_comment": "Set testMode to false to use your real AdMob IDs above. Keep true for Google test ads during development."
+}
