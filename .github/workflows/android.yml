@@ -1,1 +1,203 @@
+name: Android APK Build
 
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Locate project (full tree or project.zip)
+        run: |
+          if [ -f package.json ]; then
+            echo "PROJECT_DIR=." >> "$GITHUB_ENV"
+          elif [ -f project.zip ]; then
+            mkdir -p _project
+            unzip -o -q project.zip -d _project
+            P=$(find _project -maxdepth 3 -name package.json -not -path "*/node_modules/*" | head -n1)
+            if [ -z "$P" ]; then echo "package.json not found inside project.zip"; exit 1; fi
+            echo "PROJECT_DIR=$(dirname "$P")" >> "$GITHUB_ENV"
+          else
+            echo "Neither package.json nor project.zip found in the repository root"
+            exit 1
+          fi
+
+      - name: Use settings files from the repository root (if you added them)
+        run: |
+          if [ "$PROJECT_DIR" != "." ]; then
+            for f in ads-config.json; do [ -f "$f" ] && cp "$f" "$PROJECT_DIR/$f" && echo "Using $f from the repository root"; done
+            mkdir -p "$PROJECT_DIR/native/res/raw"
+            for f in promo_intro.mp4 promo_outro.mp4; do [ -f "$f" ] && cp "$f" "$PROJECT_DIR/native/res/raw/$f" && echo "Using $f from the repository root"; done
+          fi
+          true
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Accept Android SDK licenses (SDK is preinstalled on the runner)
+        run: |
+          mkdir -p "$ANDROID_HOME/licenses"
+          printf '\n8933bad161af4178b1185d1a37fbf41ea5269c55\nd56f5187479451eabf01fb78af6dfcb131a6481e\n24333f8a63b6825ea9c5514f83c2829b004d1fee\n84831b9409646a918e30573bab4c9c91346d8abd\n' > "$ANDROID_HOME/licenses/android-sdk-license"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          echo "SDK: $ANDROID_HOME"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install Node dependencies
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: npm install --no-audit --no-fund
+
+      - name: Build web app
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: npm run build
+
+      - name: Generate Android project (Capacitor)
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          rm -rf android
+          npx cap add android
+
+      - name: Apply native Android code (service, plugin, manifest, resources)
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: node scripts/patch-android.js
+
+      - name: Sync Capacitor
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: npx cap sync android
+
+      - name: Remember downloaded libraries (makes later builds faster and safer)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/patch-android.js', '**/package.json') }}
+          restore-keys: gradle-${{ runner.os }}-
+
+      - name: Build debug APK (retries; if a new feature breaks the build it builds without it)
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          set -o pipefail
+          GOPTS="--no-daemon --console=plain -Dorg.gradle.internal.http.connectionTimeout=90000 -Dorg.gradle.internal.http.socketTimeout=90000 -Dorg.gradle.internal.repository.max.retries=6 -Dorg.gradle.internal.repository.initial.backoff=2000"
+          build() { ( cd android && chmod +x gradlew && ./gradlew assembleDebug $GOPTS 2>&1 | tee ../gradle-build.log ); }
+          rebuild_with() { rm -rf android; npx cap add android > /dev/null; UMP_ADS=$1 UMP_PROMO=$2 UMP_FALLBACK=1 node scripts/patch-android.js; npx cap sync android > /dev/null; }
+          ok=0
+          for i in 1 2; do
+            echo "=== Build attempt $i (all features) ==="
+            if build; then ok=1; break; fi
+            sleep 20
+          done
+          if [ "$ok" != "1" ]; then
+            echo "::warning::The full build failed. Building WITHOUT the video promo clips."
+            rebuild_with on off
+            if build; then ok=1; fi
+          fi
+          if [ "$ok" != "1" ]; then
+            echo "::warning::Building WITHOUT ads and promo clips."
+            rebuild_with off off
+            if build; then ok=1; fi
+          fi
+          if [ "$ok" != "1" ]; then
+            echo ""
+            echo "################ ERROR SUMMARY (screenshot this part) ################"
+            grep -n -A14 "What went wrong" gradle-build.log | tail -45
+            grep -n "error:" gradle-build.log | head -15
+            exit 1
+          fi
+
+      - name: Verify APK exists
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          APK=android/app/build/outputs/apk/debug/app-debug.apk
+          if [ -f "$APK" ]; then ls -l "$APK"; else echo "APK NOT FOUND"; exit 1; fi
+
+      - name: Give the APK a fixed name (stable download link)
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk android/app/build/outputs/apk/debug/UMusicPlayer.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: UMusicPlayer-APK
+          path: ${{ env.PROJECT_DIR }}/android/app/build/outputs/apk/debug/UMusicPlayer.apk
+          if-no-files-found: error
+
+      - name: Publish APK to a GitHub Release (direct download link)
+        continue-on-error: true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: U Music Player (build ${{ github.run_number }})
+          make_latest: true
+          body_path: ${{ env.PROJECT_DIR }}/RELEASE_NOTES.md
+          files: ${{ env.PROJECT_DIR }}/android/app/build/outputs/apk/debug/UMusicPlayer.apk
+
+  website:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    continue-on-error: true
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Locate project (full tree or project.zip)
+        run: |
+          if [ -f package.json ]; then
+            echo "PROJECT_DIR=." >> "$GITHUB_ENV"
+          elif [ -f project.zip ]; then
+            mkdir -p _project
+            unzip -o -q project.zip -d _project
+            P=$(find _project -maxdepth 3 -name package.json -not -path "*/node_modules/*" | head -n1)
+            if [ -z "$P" ]; then echo "package.json not found inside project.zip"; exit 1; fi
+            echo "PROJECT_DIR=$(dirname "$P")" >> "$GITHUB_ENV"
+          else
+            echo "Neither package.json nor project.zip found in the repository root"
+            exit 1
+          fi
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Build website
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          npm install --no-audit --no-fund
+          npm run build
+          touch www/.nojekyll
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload website
+        uses: actions/upload-pages-artifact@v3
+        with:
+          name: website-files-${{ github.run_attempt }}
+          path: ${{ env.PROJECT_DIR }}/www
+
+      - name: Publish website (GitHub Pages)
+        id: deployment
+        uses: actions/deploy-pages@v4
+        with:
+          artifact_name: website-files-${{ github.run_attempt }}
